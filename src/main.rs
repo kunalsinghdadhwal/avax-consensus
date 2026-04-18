@@ -1,7 +1,12 @@
-use std::fmt;
 use byteorder::{LittleEndian, WriteBytesExt};
 use rand::thread_rng;
 use ring::digest::{self, digest};
+use std::{
+    collections::HashMap,
+    fmt,
+    sync::{Arc, Mutex, mpsc::channel},
+    thread,
+};
 
 fn main() {
     let mut net = Network::new(10);
@@ -91,5 +96,58 @@ pub const MAX_EPOCHS: u32 = 10;
 pub const THRESHOLD: f32 = 0.8;
 pub const CONVICTION_THRESHOLD: f32 = 0.9;
 
+#[derive(Debug)]
+struct Network {
+    nodes: HashMap<u64, Arc<Mutex<Node>>>,
+    reciever: Arc<Mutex<Receiver<(u64, Message)>>>,
+}
 
-#[]
+impl Network {
+    fn new(n: u64) -> Self {
+        let (sender, reciever) = channel();
+        Network {
+            nodes: (0..n)
+                .map(|id| (id, Arc::new(Mutex::new(Node::new(id, sender.clone())))))
+                .collect(),
+            reciever: Arc::new(Mutex::new(reciever)),
+        }
+    }
+
+    fn run(&self) {
+        let reciever = self.reciever.clone();
+        let nodes = self.nodes.clone();
+
+        thread::spawn(move || {
+            loop {
+                let (origin, msg) = reciever.lock().unwrap().recv().unwrap();
+                match msg {
+                    Message::Query(ref query) => {
+                        let smaples = sample_nodes(&nodes, SAMPLES, origin);
+                        for id in smaples {
+                            nodes
+                                .get(&id)
+                                .unwrap()
+                                .lock()
+                                .unwrap()
+                                .handle_message(origin, &msg);
+                        }
+                    }
+                    Message::QueryResponse((to, ref _response)) => {
+                        nodes
+                            .get(&to)
+                            .unwrap()
+                            .lock()
+                            .unwrap()
+                            .handle_message(origin, &msg);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        });
+    }
+}
+
+fn sample_nodes(nodes: &HashMap<u64, Arc<Mutex<Node>>>, n: usize, exclude: u64) -> Vec<u64> {
+    let ids: Vec<u64> = nodes.keys().copied().filter(|&id| id != exclude).collect();
+    ids.choose_multiple(&mut thread_rng(), n).copied().collect()
+}
