@@ -1,15 +1,19 @@
 use byteorder::{LittleEndian, WriteBytesExt};
-use rand::thread_rng;
+use core::hash;
+use rand::prelude::IndexedRandom;
 use ring::digest::{self, digest};
 use std::{
     collections::HashMap,
     fmt,
-    sync::{Arc, Mutex, mpsc::channel},
+    sync::{
+        Arc, Mutex,
+        mpsc::{Receiver, Sender, channel},
+    },
     thread,
 };
 
 fn main() {
-    let mut net = Network::new(10);
+    let net = Network::new(10);
 
     net.run();
 
@@ -75,7 +79,7 @@ impl Transaction {
     fn random() -> Self {
         Transaction {
             nonce: rand::random::<u64>(),
-            data: thread_rng().gen_range(0..100),
+            data: rand::random_range(0..100),
         }
     }
 
@@ -149,5 +153,127 @@ impl Network {
 
 fn sample_nodes(nodes: &HashMap<u64, Arc<Mutex<Node>>>, n: usize, exclude: u64) -> Vec<u64> {
     let ids: Vec<u64> = nodes.keys().copied().filter(|&id| id != exclude).collect();
-    ids.choose_multiple(&mut thread_rng(), n).copied().collect()
+    let mut rng = rand::rng();
+    ids.sample(&mut rng, n).copied().collect()
+}
+
+#[derive(Debug, Clone)]
+struct TxState {
+    epoch: u32,
+    tx: Transaction,
+    status: Status,
+    responses: Vec<Status>,
+    is_final: bool,
+    cnt_valid: u32,
+    cnt_invalid: u32,
+
+    cnt: u32,
+    last_status: Status,
+}
+
+impl TxState {
+    fn new(tx: Transaction, status: Status) -> Self {
+        TxState {
+            epoch: 0,
+            tx,
+            status,
+            responses: Vec::new(),
+            is_final: false,
+            cnt_valid: 0,
+            cnt_invalid: 0,
+            cnt: 0,
+            last_status: Status::Invalid,
+        }
+    }
+
+    fn incr_status(&mut self, s: &Status) -> u32 {
+        match s {
+            Status::Valid => {
+                self.cnt_valid += 1;
+                self.cnt_valid
+            }
+            Status::Invalid => {
+                self.cnt_invalid += 1;
+                self.cnt_invalid
+            }
+        }
+    }
+
+    fn status_cnt(&self, s: &Status) -> u32 {
+        match s {
+            Status::Valid => self.cnt_valid,
+            Status::Invalid => self.cnt_invalid,
+        }
+    }
+
+    fn advance(&mut self) {
+        self.epoch += 1;
+        self.responses.clear();
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Node {
+    id: u64,
+    mempool: HashMap<Hash, TxState>,
+    sender: Sender<(u64, Message)>,
+}
+
+impl Node {
+    fn new(id: u64, sender: Sender<(u64, Message)>) -> Self {
+        Node {
+            id,
+            mempool: HashMap::new(),
+            sender,
+        }
+    }
+
+    fn handle_message(&mut self, _origin: u64, _msg: &Message) {
+        match msg {
+            Message::Query(q) => self.handle_query(origin, q),
+            Message::QueryResponse((_to, response)) => {
+                if let Some((hash, status)) = self.handle_query_response(response) {
+                    println!(
+                        "Node {} decided {:?} for Transaction {}",
+                        self.id, status, hash
+                    );
+                }
+            }
+            Message::Transaction(tx) => self.handle_transaction(tx),
+        }
+    }
+
+    fn handle_query(&mut self, origin: u64, query: &QueryMessage) {
+        let hash = query.tx.hash();
+        let state = if let Some(existing) = self.mempool.get(&hash) {
+            existing.clone()
+        } else {
+            let state = TxState::new(query.tx.clone(), query.status.clone());
+            self.mempool.insert(hash.clone(), state.clone());
+            self.send_query(query.tx.clone(), query.status.clone());
+            state
+        };
+
+        self.send_response(origin, state.tx.hash(), state.status.clone());
+    }
+
+    
+
+    fn send_query(&self, tx: Transaction, status: Status) {
+        let msg = Message::Query(QueryMessage { tx, status });
+        let _ = self.sender.send((self.id, msg));
+    }
+
+    fn send_response(&self, to: u64, hash: Hash, status: Status) {
+        let msg = Message::QueryResponse((to, QueryResponse { hash, status }));
+        let _ = self.sender.send((self.id, msg));
+    }
+
+    fn verify_transaction(&self, tx: &Transaction) -> Status {
+        if tx.data < 7 {
+            Status::Valid
+        } else {
+            Status::Invalid
+        }
+    }
 }
