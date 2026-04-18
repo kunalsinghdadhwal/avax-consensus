@@ -2,6 +2,9 @@
 name = "avax-consensus"
 version = "0.1.0"
 edition = "2024"
+authors = ["Kunal <kunalsinghdadhwal@gmail.com>"]
+description = "A simple implementation of a consensus protocol for Avalanche."
+license = "MIT"
 
 [dependencies]
 byteorder = "1.5.0"
