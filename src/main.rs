@@ -1,4 +1,7 @@
 use std::fmt;
+use byteorder::{LittleEndian, WriteBytesExt};
+use rand::thread_rng;
+use ring::digest::{self, digest};
 
 fn main() {
     let mut net = Network::new(10);
@@ -32,16 +35,61 @@ impl fmt::Debug for Hash {
     }
 }
 
-
 #[derive(Debug)]
 enum Message {
     Query(QueryMessage),
     QueryResponse((u64, QueryResponse)),
-    Transaction(Transaction)
+    Transaction(Transaction),
 }
 
 #[derive(Debug, Clone, PartialEq)]
 enum Status {
     Valid,
-    Invalid
+    Invalid,
 }
+
+#[derive(Debug)]
+struct QueryResponse {
+    hash: Hash,
+    status: Status,
+}
+
+#[derive(Debug)]
+struct QueryMessage {
+    tx: Transaction,
+    status: Status,
+}
+
+#[derive(Debug, Clone)]
+struct Transaction {
+    nonce: u64,
+    data: i32,
+}
+
+impl Transaction {
+    fn random() -> Self {
+        Transaction {
+            nonce: rand::random::<u64>(),
+            data: thread_rng().gen_range(0..100),
+        }
+    }
+
+    fn serialize(&self) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.write_u64::<LittleEndian>(self.nonce).unwrap();
+        bytes
+    }
+
+    fn hash(&self) -> Hash {
+        let digest = digest(&digest::SHA256, &self.serialize());
+        Hash(digest.as_ref().to_vec())
+    }
+}
+
+pub const SAMPLES: usize = 10;
+pub const MAX_EPOCHS: u32 = 10;
+pub const THRESHOLD: f32 = 0.8;
+pub const CONVICTION_THRESHOLD: f32 = 0.9;
+
+
+#[]
