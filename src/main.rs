@@ -13,14 +13,29 @@ use std::{
 
 fn main() {
     let net = Network::new(10);
+    println!(
+        "[BOOT] network started: nodes={}, sample_size={}",
+        net.nodes.len(),
+        SAMPLES
+    );
 
     net.run();
+    let mut tx_seq: u64 = 0;
 
     loop {
+        tx_seq += 1;
         let tx = Transaction::random();
-        println!("Sending new transaction into the network {}", &tx.hash());
+        let tx_hash = tx.hash();
 
         let id = rand::random_range(0..net.nodes.len() as u64);
+        println!(
+            "[TX {:05}] inject node={:<2} hash={} data={} nonce={}",
+            tx_seq,
+            id,
+            tx_hash.short(),
+            tx.data,
+            tx.nonce
+        );
         let node = net.nodes.get(&id).unwrap();
         node.lock()
             .unwrap()
@@ -36,6 +51,11 @@ struct Hash(Vec<u8>);
 impl Hash {
     fn to_hex(&self) -> String {
         hex::encode(&self.0)
+    }
+
+    fn short(&self) -> String {
+        let prefix_len = self.0.len().min(6);
+        hex::encode(&self.0[..prefix_len])
     }
 }
 
@@ -62,6 +82,47 @@ enum Message {
 enum Status {
     Valid,
     Invalid,
+}
+
+impl fmt::Display for Status {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Status::Valid => write!(f, "valid"),
+            Status::Invalid => write!(f, "invalid"),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum ValidationError {
+    NonceIsZero,
+    DataOutOfRange {
+        data: i32,
+        min: i32,
+        max: i32,
+    },
+    PolicyRejected {
+        first_hash_byte: u8,
+        max_allowed: u8,
+    },
+}
+
+impl fmt::Display for ValidationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ValidationError::NonceIsZero => write!(f, "nonce must be non-zero"),
+            ValidationError::DataOutOfRange { data, min, max } => {
+                write!(f, "data {} out of range [{}..={}]", data, min, max)
+            }
+            ValidationError::PolicyRejected {
+                first_hash_byte,
+                max_allowed,
+            } => write!(
+                f,
+                "policy rejected: first hash byte 0x{first_hash_byte:02x} > 0x{max_allowed:02x}"
+            ),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -93,6 +154,7 @@ impl Transaction {
     fn serialize(&self) -> Vec<u8> {
         let mut bytes = Vec::new();
         bytes.write_u64::<LittleEndian>(self.nonce).unwrap();
+        bytes.write_i32::<LittleEndian>(self.data).unwrap();
         bytes
     }
 
@@ -106,6 +168,9 @@ pub const SAMPLES: usize = 9;
 pub const MAX_EPOCHS: u32 = 10;
 pub const THRESHOLD: f32 = 0.8;
 pub const CONVICTION_THRESHOLD: f32 = 0.9;
+pub const TX_DATA_MIN: i32 = 0;
+pub const TX_DATA_MAX: i32 = 99;
+pub const POLICY_MAX_FIRST_HASH_BYTE: u8 = 0x7f;
 
 #[derive(Debug)]
 struct Network {
@@ -226,6 +291,14 @@ struct Node {
     sender: Sender<(u64, Message)>,
 }
 
+#[derive(Debug)]
+struct Decision {
+    hash: Hash,
+    status: Status,
+    valid_votes: u32,
+    invalid_votes: u32,
+}
+
 impl Node {
     fn new(id: u64, sender: Sender<(u64, Message)>) -> Self {
         Node {
@@ -239,10 +312,14 @@ impl Node {
         match msg {
             Message::Query(q) => self.handle_query(origin, q),
             Message::QueryResponse((_to, response)) => {
-                if let Some((hash, status)) = self.handle_query_response(response) {
+                if let Some(decision) = self.handle_query_response(response) {
                     println!(
-                        "Node {} decided {:?} for Transaction {}",
-                        self.id, status, hash
+                        "[DECISION] node={:<2} tx={} status={} votes(valid={}, invalid={})",
+                        self.id,
+                        decision.hash.short(),
+                        decision.status,
+                        decision.valid_votes,
+                        decision.invalid_votes
                     );
                 }
             }
@@ -252,20 +329,34 @@ impl Node {
 
     fn handle_query(&mut self, origin: u64, query: &QueryMessage) {
         let hash = query.tx.hash();
+        let local_status = self.validation_status(&query.tx);
+        if query.status != local_status {
+            println!(
+                "[REVALIDATE] node={:<2} tx={} peer_status={} local_status={}",
+                self.id,
+                hash.short(),
+                query.status,
+                local_status
+            );
+        }
         let state = if let Some(existing) = self.mempool.get(&hash) {
             existing.clone()
         } else {
-            let state = TxState::new(query.tx.clone(), query.status.clone());
+            let state = TxState::new(query.tx.clone(), local_status.clone());
             self.mempool.insert(hash.clone(), state.clone());
-            self.send_query(query.tx.clone(), query.status.clone());
+            self.send_query(query.tx.clone(), local_status.clone());
             state
         };
 
-        self.send_response(origin, state.tx.hash(), state.status.clone());
+        self.send_response(origin, state.tx.hash(), local_status);
     }
 
-    fn handle_query_response(&mut self, response: &QueryResponse) -> Option<(Hash, Status)> {
+    fn handle_query_response(&mut self, response: &QueryResponse) -> Option<Decision> {
         if let Some(state) = self.mempool.get_mut(&response.hash) {
+            if state.is_final {
+                return None;
+            }
+
             state.responses.push(response.status.clone());
             state.incr_status(&response.status);
 
@@ -279,7 +370,12 @@ impl Node {
 
                 state.status = next_status.clone();
                 state.is_final = true;
-                return Some((response.hash.clone(), next_status));
+                return Some(Decision {
+                    hash: response.hash.clone(),
+                    status: next_status,
+                    valid_votes: state.cnt_valid,
+                    invalid_votes: state.cnt_invalid,
+                });
             }
         }
 
@@ -287,9 +383,25 @@ impl Node {
     }
 
     fn handle_transaction(&mut self, tx: &Transaction) {
-        let status = self.verify_transaction(tx);
+        let status = self.validation_status(tx);
+        let hash = tx.hash();
+
+        match self.validate_transaction(tx) {
+            Ok(()) => println!(
+                "[VALIDATION] node={:<2} tx={} status=valid",
+                self.id,
+                hash.short()
+            ),
+            Err(reason) => println!(
+                "[VALIDATION] node={:<2} tx={} status=invalid reason={}",
+                self.id,
+                hash.short(),
+                reason
+            ),
+        }
+
         self.mempool
-            .insert(tx.hash(), TxState::new(tx.clone(), status.clone()));
+            .insert(hash, TxState::new(tx.clone(), status.clone()));
         self.send_query(tx.clone(), status);
     }
 
@@ -303,11 +415,36 @@ impl Node {
         let _ = self.sender.send((self.id, msg));
     }
 
-    fn verify_transaction(&self, tx: &Transaction) -> Status {
-        if tx.data < 7 {
+    fn validation_status(&self, tx: &Transaction) -> Status {
+        if self.validate_transaction(tx).is_ok() {
             Status::Valid
         } else {
             Status::Invalid
         }
+    }
+
+    fn validate_transaction(&self, tx: &Transaction) -> Result<(), ValidationError> {
+        if tx.nonce == 0 {
+            return Err(ValidationError::NonceIsZero);
+        }
+
+        if !(TX_DATA_MIN..=TX_DATA_MAX).contains(&tx.data) {
+            return Err(ValidationError::DataOutOfRange {
+                data: tx.data,
+                min: TX_DATA_MIN,
+                max: TX_DATA_MAX,
+            });
+        }
+
+        let tx_hash = tx.hash();
+        let first_hash_byte = tx_hash.0.first().copied().unwrap_or(u8::MAX);
+        if first_hash_byte > POLICY_MAX_FIRST_HASH_BYTE {
+            return Err(ValidationError::PolicyRejected {
+                first_hash_byte,
+                max_allowed: POLICY_MAX_FIRST_HASH_BYTE,
+            });
+        }
+
+        Ok(())
     }
 }
