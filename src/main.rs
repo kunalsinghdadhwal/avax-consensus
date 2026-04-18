@@ -1,5 +1,4 @@
 use byteorder::{LittleEndian, WriteBytesExt};
-use core::hash;
 use rand::prelude::IndexedRandom;
 use ring::digest::{self, digest};
 use std::{
@@ -20,6 +19,14 @@ fn main() {
     loop {
         let tx = Transaction::random();
         println!("Sending new transaction into the network {}", &tx.hash());
+
+        let id = rand::random_range(0..net.nodes.len() as u64);
+        let node = net.nodes.get(&id).unwrap();
+        node.lock()
+            .unwrap()
+            .handle_message(0, &Message::Transaction(tx));
+
+        thread::sleep(std::time::Duration::from_millis(500));
     }
 }
 
@@ -95,7 +102,7 @@ impl Transaction {
     }
 }
 
-pub const SAMPLES: usize = 10;
+pub const SAMPLES: usize = 9;
 pub const MAX_EPOCHS: u32 = 10;
 pub const THRESHOLD: f32 = 0.8;
 pub const CONVICTION_THRESHOLD: f32 = 0.9;
@@ -125,7 +132,7 @@ impl Network {
             loop {
                 let (origin, msg) = reciever.lock().unwrap().recv().unwrap();
                 match msg {
-                    Message::Query(ref query) => {
+                    Message::Query(_) => {
                         let smaples = sample_nodes(&nodes, SAMPLES, origin);
                         for id in smaples {
                             nodes
@@ -228,7 +235,7 @@ impl Node {
         }
     }
 
-    fn handle_message(&mut self, _origin: u64, _msg: &Message) {
+    fn handle_message(&mut self, origin: u64, msg: &Message) {
         match msg {
             Message::Query(q) => self.handle_query(origin, q),
             Message::QueryResponse((_to, response)) => {
@@ -257,7 +264,34 @@ impl Node {
         self.send_response(origin, state.tx.hash(), state.status.clone());
     }
 
-    
+    fn handle_query_response(&mut self, response: &QueryResponse) -> Option<(Hash, Status)> {
+        if let Some(state) = self.mempool.get_mut(&response.hash) {
+            state.responses.push(response.status.clone());
+            state.incr_status(&response.status);
+
+            let total = state.cnt_valid + state.cnt_invalid;
+            if total >= SAMPLES as u32 {
+                let next_status = if state.cnt_valid >= state.cnt_invalid {
+                    Status::Valid
+                } else {
+                    Status::Invalid
+                };
+
+                state.status = next_status.clone();
+                state.is_final = true;
+                return Some((response.hash.clone(), next_status));
+            }
+        }
+
+        None
+    }
+
+    fn handle_transaction(&mut self, tx: &Transaction) {
+        let status = self.verify_transaction(tx);
+        self.mempool
+            .insert(tx.hash(), TxState::new(tx.clone(), status.clone()));
+        self.send_query(tx.clone(), status);
+    }
 
     fn send_query(&self, tx: Transaction, status: Status) {
         let msg = Message::Query(QueryMessage { tx, status });
